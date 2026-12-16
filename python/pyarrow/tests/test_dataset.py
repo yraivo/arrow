@@ -1083,6 +1083,7 @@ def test_file_format_pickling(pickle_module):
     formats = [
         ds.IpcFileFormat(),
         ds.CsvFileFormat(),
+        ds.CsvFileFormat(pa.csv.ParseOptions(pad_short_rows=True)),
         ds.CsvFileFormat(pa.csv.ParseOptions(delimiter='\t',
                                              ignore_empty_lines=True)),
         ds.CsvFileFormat(read_options=pa.csv.ReadOptions(
@@ -1790,6 +1791,62 @@ def test_fragments_parquet_row_groups_predicate(tempdir):
 
 
 @pytest.mark.parquet
+def test_parquet_cast_timestamp_filter(tempdir):
+    table = pa.table({"x": ["2009-01-01 12:00:00", "2009-01-03 12:00:00"]})
+    _, path = _create_single_file(tempdir, table)
+    schema = pa.schema([("x", pa.timestamp("s"))])
+    dataset = ds.dataset(path, schema=schema)
+    cutoff = pa.scalar(datetime.datetime(2009, 1, 2), type=pa.timestamp('s'))
+    predicate = ds.field('x') <= cutoff
+    assert dataset.filter(predicate).head(10).equals(table.slice(0, 1).cast(schema))
+
+
+@pytest.mark.parquet
+def test_parquet_fragment_reordered_filter_schema(tempdir):
+    _, dataset = _create_dataset_for_fragments(tempdir, chunk_size=2)
+    fragment = list(dataset.get_fragments())[0]
+    schema = pa.schema([dataset.schema.field("f2"), dataset.schema.field("f1")])
+    expr = ds.field(1) >= 2
+    parts = fragment.split_by_row_group(expr, schema=schema)
+    assert [p.row_groups[0].id for p in parts] == [1]
+    assert [g.id for g in fragment.subset(expr, schema=schema).row_groups] == [1]
+    assert fragment.subset(expr).row_groups == []
+
+
+@pytest.mark.parquet
+def test_parquet_partition_pruning_field_refs():
+    sink = pa.BufferOutputStream()
+    pq.write_table(pa.table({"y": [1, 2, 3]}), sink, row_group_size=2)
+    fragment = ds.ParquetFileFormat().make_fragment(
+        sink.getvalue(), partition_expression=ds.field(1) == 1)
+    schema = pa.schema([("y", pa.int64()), ("part", pa.int64())])
+    expr = ds.field("part") == 1
+    scanner = ds.Scanner.from_fragment(fragment, schema=schema, filter=expr)
+    assert scanner.count_rows() == scanner.to_table().num_rows
+    parts = fragment.split_by_row_group(expr, schema=schema)
+    assert [p.row_groups[0].id for p in parts] == [0, 1]
+
+
+@pytest.mark.parquet
+def test_parquet_reordered_timestamp_filter():
+    ts = pa.timestamp("ms")
+    dates = [datetime.datetime(2009, 1, day) for day in [10, 10, 10, 1, 1, 1]]
+    table = pa.table({
+        "other": pa.array(dates, type=ts),
+        "x": [f"2009-01-{day:02d}" for day in [1, 2, 3, 4, 20, 21]],
+    })
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink, row_group_size=2)
+    fragment = ds.ParquetFileFormat().make_fragment(sink.getvalue())
+    schema = pa.schema([("x", ts), ("other", ts)])
+    expr = ds.field(0) < pa.scalar(datetime.datetime(2009, 1, 5), type=ts)
+    scanner = ds.Scanner.from_fragment(fragment, schema=schema, filter=expr)
+    assert scanner.to_table().column("x").to_pylist() == [
+        datetime.datetime(2009, 1, day) for day in [1, 2, 3, 4]]
+    assert scanner.count_rows() == 4
+
+
+@pytest.mark.parquet
 def test_fragments_parquet_row_groups_reconstruct(tempdir, dataset_reader,
                                                   pickle_module):
     table, dataset = _create_dataset_for_fragments(tempdir, chunk_size=2)
@@ -1928,6 +1985,12 @@ def test_fragments_parquet_subset_with_nested_fields(tempdir):
     assert subfrag.num_row_groups == 2
     subfrag = fragment.subset(ds.field("col", "f2", "f22") <= 2)
     assert subfrag.num_row_groups == 1
+
+    schema = pa.schema([("col", pa.struct([("f2", f2.type), ("f1", f1.type)]))])
+    expr = ds.field(0, 0, 1) <= 2
+    parts = fragment.split_by_row_group(expr, schema=schema)
+    assert [p.row_groups[0].id for p in parts] == [0]
+    assert [g.id for g in fragment.subset(expr, schema=schema).row_groups] == [0]
 
     # nonexisting field ref
     with pytest.raises(pa.ArrowInvalid, match="No match for FieldRef.Nested"):
@@ -3574,6 +3637,24 @@ def test_csv_format_options_generate_columns(tempdir, dataset_reader):
                                    'f1': pa.array(["a"]),
                                    'f2': pa.array([True]),
                                    'f3': pa.array([1])}))
+
+
+def test_csv_format_pad_short_rows(tempdir, dataset_reader):
+    path = str(tempdir / 'short.csv')
+    with open(path, 'w') as sink:
+        sink.write('a,b,c\n1,2,3\n4,5\n6\n')
+
+    # With pad_short_rows=True, short rows are padded with nulls
+    format_padded = ds.CsvFileFormat(
+        parse_options=pa.csv.ParseOptions(pad_short_rows=True)
+    )
+    dataset_padded = ds.dataset(path, format=format_padded)
+    result = dataset_reader.to_table(dataset_padded)
+    assert result.to_pydict() == {
+        'a': [1, 4, 6],
+        'b': [2, 5, None],
+        'c': [3, None, None],
+    }
 
 
 def test_csv_fragment_options(tempdir, dataset_reader):
@@ -5734,6 +5815,62 @@ def test_filtered_dataset(tempdir, pickle_module):
         ds.FilteredDataset(dataset, pc.field("missing") > 1)
     with pytest.raises(TypeError):
         ds.FilteredDataset(dataset, pc.field("value") + 1)
+
+
+@pytest.mark.parametrize("dataset_type", [
+    "filesystem",
+    "union",
+    "union_of_filtered",
+    "filtered",
+])
+def test_dataset_filter_pickling(tempdir, pickle_module, dataset_type):
+    t1 = pa.table({"colA": [1, 2, 6, 8], "col2": ["a", "b", "f", "g"]})
+    t2 = pa.table({"colA": [9, 10], "col2": ["h", "i"]})
+
+    ds.write_dataset(t1, tempdir / "t1", format="ipc")
+    base1 = ds.dataset(tempdir / "t1", format="ipc")
+
+    if dataset_type == "filesystem":
+        dataset = base1
+        expected_cls = ds.FileSystemDataset
+        filter_expr = pc.field("colA") < 3
+        expected = pa.table({"colA": [1, 2], "col2": ["a", "b"]})
+    elif dataset_type == "union":
+        ds.write_dataset(t2, tempdir / "t2", format="ipc")
+        base2 = ds.dataset(tempdir / "t2", format="ipc")
+        dataset = ds.dataset([base1, base2])
+        expected_cls = ds.UnionDataset
+        filter_expr = (pc.field("colA") < 3) | (pc.field("colA") == 9)
+        expected = pa.table({"colA": [1, 2, 9], "col2": ["a", "b", "h"]})
+    elif dataset_type == "union_of_filtered":
+        ds.write_dataset(t2, tempdir / "t2", format="ipc")
+        base2 = ds.dataset(tempdir / "t2", format="ipc")
+        dataset = ds.dataset([
+            base1.filter(pc.field("colA") < 6),
+            base2.filter(pc.field("colA") < 10),
+        ])
+        expected_cls = ds.UnionDataset
+        filter_expr = pc.field("col2") != "a"
+        expected = pa.table({"colA": [2, 9], "col2": ["b", "h"]})
+    elif dataset_type == "filtered":
+        dataset = ds.FilteredDataset(base1, pc.field("colA") > 1)
+        expected_cls = ds.FilteredDataset
+        filter_expr = pc.field("colA") < 8
+        expected = pa.table({"colA": [2, 6], "col2": ["b", "f"]})
+    else:
+        raise NotImplementedError
+
+    assert isinstance(dataset, expected_cls)
+    filtered = dataset.filter(filter_expr)
+    assert filtered.to_table().sort_by("colA") == expected
+
+    restored = pickle_module.loads(pickle_module.dumps(filtered))
+    assert isinstance(restored, expected_cls)
+    assert restored.to_table().sort_by("colA") == expected
+
+    # Check a filter is set, which will cause get_fragments to fail:
+    with pytest.raises(ValueError, match="Retrieving fragments of a filtered"):
+        restored.get_fragments()
 
 
 @pytest.mark.parquet

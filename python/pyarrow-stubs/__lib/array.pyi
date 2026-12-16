@@ -17,15 +17,21 @@
 
 import builtins
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from typing import Any, ClassVar, Self, SupportsIndex, TypeAlias, overload
+from typing import (
+    Any,
+    ClassVar,
+    Generic,
+    Self,
+    SupportsIndex,
+    TypeAlias,
+    TypeVar,
+    overload,
+)
 
 import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
-# Placeholders (Any) until scalar.pyi is annotated; mypy rejects them as
-# types when imported through pyarrow.lib.
-from pyarrow.__lib.scalar import Int64Scalar, Scalar
 from pyarrow._compute import CastOptions
 from pyarrow._stubs_typing import (
     Indices,
@@ -47,8 +53,10 @@ from pyarrow.lib import (
     Device,
     DeviceAllocationType,
     Field,
+    Int64Scalar,
     MemoryManager,
     MemoryPool,
+    Scalar,
     Tensor,
     _Weakrefable,
 )
@@ -75,9 +83,7 @@ def array(
     memory_pool: MemoryPool | None = None,
 ) -> Array: ...
 @overload
-def asarray(  # type: ignore[overload-overlap]
-    values: ChunkedArray, type: Any | None = None
-) -> ChunkedArray: ...
+def asarray(values: ChunkedArray, type: Any | None = None) -> ChunkedArray: ...
 @overload
 def asarray(
     values: _ArrayConstructorInput,
@@ -117,7 +123,10 @@ class ArrayStatistics(_Weakrefable):
     @property
     def is_max_exact(self) -> bool | None: ...
 
-class _PandasConvertible(_Weakrefable):
+# to_pandas() arrays return Series, tables return DataFrame
+_PandasT = TypeVar("_PandasT", pd.Series, pd.DataFrame)
+
+class _PandasConvertible(_Weakrefable, Generic[_PandasT]):
     def to_pandas(
         self,
         memory_pool: MemoryPool | None = None,
@@ -136,9 +145,9 @@ class _PandasConvertible(_Weakrefable):
         maps_as_pydicts: MapsAsPydicts | None = None,
         types_mapper: Any = None,  # Callable[[DataType], ExtensionDtype | None] | None
         coerce_temporal_nanoseconds: bool = False,
-    ) -> pd.Series | pd.DataFrame: ...
+    ) -> _PandasT: ...
 
-class Array(_PandasConvertible):
+class Array(_PandasConvertible[pd.Series]):
     __hash__: ClassVar[None]  # type: ignore[assignment]
     def diff(self, other: Array) -> str: ...
     def cast(
@@ -293,7 +302,7 @@ class Array(_PandasConvertible):
     @overload
     def __add__(self, other: ChunkedArray, /) -> ChunkedArray: ...
     @overload
-    def __add__(self, other: Array | float, /) -> Array: ...
+    def __add__(self, other: Array | Scalar | float, /) -> Array: ...
     @overload
     def __add__(self, other: Any, /) -> Array | ChunkedArray: ...
     __sub__ = __add__
@@ -307,7 +316,7 @@ class Array(_PandasConvertible):
     @overload
     def __pow__(self, other: ChunkedArray, mod: None = None, /) -> ChunkedArray: ...
     @overload
-    def __pow__(self, other: Array | float, mod: None = None, /) -> Array: ...
+    def __pow__(self, other: Array | Scalar | float, mod: None = None, /) -> Array: ...
     @overload
     def __pow__(self, other: Any, mod: None = None, /) -> Array | ChunkedArray: ...
 
@@ -336,6 +345,8 @@ class TimestampArray(NumericArray): ...
 class Time32Array(NumericArray): ...
 class Time64Array(NumericArray): ...
 class DurationArray(NumericArray): ...
+class MonthIntervalArray(Array): ...
+class DayTimeIntervalArray(Array): ...
 class MonthDayNanoIntervalArray(Array): ...
 class HalfFloatArray(FloatingPointArray): ...
 class FloatArray(FloatingPointArray): ...
@@ -640,6 +651,8 @@ __all__ = [
     "Time32Array",
     "Time64Array",
     "DurationArray",
+    "MonthIntervalArray",
+    "DayTimeIntervalArray",
     "MonthDayNanoIntervalArray",
     "HalfFloatArray",
     "FloatArray",
